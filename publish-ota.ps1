@@ -185,8 +185,17 @@ $checksumAssetName = "$assetName.sha256"
 $expectedAssetUrl = "https://github.com/$GitHubRepository/releases/download/$tag/$assetName"
 if ($expectedAssetUrl.Length -ge 200) { throw 'La URL del firmware supera el límite del componente OTA.' }
 
-$existingReleaseResult = & $ghPath release view $tag --repo $GitHubRepository --json isDraft,tagName 2>$null
-$existingReleaseCode = $LASTEXITCODE
+$existingReleaseResult = @()
+$existingReleaseCode = 1
+try {
+    $existingReleaseResult = & $ghPath release view $tag --repo $GitHubRepository --json isDraft,tagName 2>$null
+    $existingReleaseCode = $LASTEXITCODE
+} catch {
+    # PowerShell 5.1 may promote gh's expected "release not found" stderr to a terminating error.
+    # Treat it as absence; any unexpected failure will be caught by release creation later.
+    $existingReleaseResult = @()
+    $existingReleaseCode = 1
+}
 $resumeDraft = $false
 if ($existingReleaseCode -eq 0) {
     $existingRelease = ConvertFrom-Json -InputObject ($existingReleaseResult -join [Environment]::NewLine)
