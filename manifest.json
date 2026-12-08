@@ -1,7 +1,7 @@
 {
-  "version": "1.0.22",
-  "url": "https://github.com/CeleminXD/otaaaaaaa-ota/releases/download/v1.0.22/otaaaaaaa-v1.0.22.bin",
+  "version": "1.0.23",
+  "url": "https://github.com/CeleminXD/otaaaaaaa-ota/releases/download/v1.0.23/otaaaaaaa-v1.0.23.bin",
   "model": "otaaaaaaa",
   "target": "esp32c6",
-  "sha256": "5104e29f0886da70102141c62cca56603b39d3bb674edccc4cdf2d159bafbdeb"
+  "sha256": "605e50c7b460dbc40e5bb138cb2744e52d3c9f3659fa0a4b9b819e53b7867cf8"
 }
