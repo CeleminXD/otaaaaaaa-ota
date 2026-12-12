@@ -16,56 +16,68 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: main
-      - name: Update manifest from release asset
+      - name: Validate firmware and update its manifest
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ github.event.release.id }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          if [[ ! "$RELEASE_TAG" =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Release tag must be MAJOR.MINOR.PATCH, optionally prefixed with v."
-            exit 1
-          fi
-          version="${RELEASE_TAG#v}"
           assets="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets")"
-          versioned_asset="otaaaaaaa-v${version}.bin"
-          if jq -e --arg name "$versioned_asset" '.[] | select(.name == $name)' <<< "$assets" >/dev/null; then
-            asset_name="$versioned_asset"
-          elif jq -e '.[] | select(.name == "otaaaaaaa.bin")' <<< "$assets" >/dev/null; then
-            asset_name="otaaaaaaa.bin"
-          else
-            echo "::error::Release must include $versioned_asset or otaaaaaaa.bin."
+          metadata_url="$(jq -r '.[] | select(.name == "ota-release.json") | .browser_download_url' <<< "$assets")"
+          if [[ -z "$metadata_url" || "$metadata_url" == "null" ]]; then
+            echo "::error::Release must include ota-release.json created by publish-ota.ps1."
             exit 1
           fi
-          asset_url="$(jq -r --arg name "$asset_name" '.[] | select(.name == $name) | .browser_download_url' <<< "$assets")"
-          if [[ "$asset_url" != https://github.com/*/releases/download/* || ${#asset_url} -ge 200 ]]; then
-            echo "::error::Release asset URL is invalid or too long for the ESP firmware."
+          curl --fail --location --retry 3 --silent --show-error "$metadata_url" -o ota-release.json
+          metadata="$(cat ota-release.json)"
+          version="$(jq -r '.version // empty' <<< "$metadata")"
+          tag_prefix="$(jq -r '.release_tag_prefix // empty' <<< "$metadata")"
+          model="$(jq -r '.model // empty' <<< "$metadata")"
+          target="$(jq -r '.target // empty' <<< "$metadata")"
+          manifest_file="$(jq -r '.manifest_file // empty' <<< "$metadata")"
+          binary_name="$(jq -r '.binary_asset // empty' <<< "$metadata")"
+          checksum_name="$(jq -r '.checksum_asset // empty' <<< "$metadata")"
+          expected_sha256="$(jq -r '.sha256 // empty' <<< "$metadata")"
+          if [[ "$(jq -r '.schema' <<< "$metadata")" != "1" ||
+                ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ||
+                -z "$tag_prefix" || "$RELEASE_TAG" != "${tag_prefix}${version}" ||
+                ! "$model" =~ ^[A-Za-z0-9_.-]{1,31}$ ||
+                ! "$target" =~ ^esp32[a-z0-9]+$ ||
+                ! "$manifest_file" =~ ^[A-Za-z0-9_.-]+\.json$ ||
+                ! "$binary_name" =~ ^[A-Za-z0-9_.-]+\.bin$ ||
+                "$checksum_name" != "${binary_name}.sha256" ||
+                ! "$expected_sha256" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "::error::OTA release metadata is invalid or does not match the release tag."
             exit 1
           fi
-          checksum_name="${asset_name}.sha256"
-          if ! jq -e --arg name "$checksum_name" '.[] | select(.name == $name)' <<< "$assets" >/dev/null; then
-            echo "::error::Release must include $checksum_name generated with the firmware package."
-            exit 1
-          fi
+          binary_url="$(jq -r --arg name "$binary_name" '.[] | select(.name == $name) | .browser_download_url' <<< "$assets")"
           checksum_url="$(jq -r --arg name "$checksum_name" '.[] | select(.name == $name) | .browser_download_url' <<< "$assets")"
-          curl --fail --location --retry 3 --silent --show-error "$asset_url" -o firmware.bin
+          if [[ -z "$binary_url" || "$binary_url" == "null" || -z "$checksum_url" || "$checksum_url" == "null" ]]; then
+            echo "::error::Release is missing its firmware binary or checksum asset."
+            exit 1
+          fi
+          if [[ "$binary_url" != https://github.com/*/releases/download/* || ${#binary_url} -ge 200 ]]; then
+            echo "::error::Firmware asset URL is invalid or exceeds the ESP OTA limit."
+            exit 1
+          fi
+          curl --fail --location --retry 3 --silent --show-error "$binary_url" -o firmware.bin
           curl --fail --location --retry 3 --silent --show-error "$checksum_url" -o firmware.sha256
           firmware_sha256="$(sha256sum firmware.bin | cut -d ' ' -f 1)"
-          expected_sha256="$(tr -d '[:space:]' < firmware.sha256)"
-          if [[ ! -s firmware.bin || ! "$firmware_sha256" =~ ^[a-f0-9]{64}$ || ! "$expected_sha256" =~ ^[a-f0-9]{64}$ || "$firmware_sha256" != "$expected_sha256" ]]; then
-            echo "::error::The released firmware does not match its packaged SHA-256 checksum."
+          checksum_sha256="$(tr -d '[:space:]' < firmware.sha256)"
+          if [[ ! -s firmware.bin || "$firmware_sha256" != "$expected_sha256" || "$checksum_sha256" != "$expected_sha256" ]]; then
+            echo "::error::Released firmware does not match the packaged SHA-256."
             exit 1
           fi
-          jq -n --arg version "$version" --arg url "$asset_url" \
-            --arg model "otaaaaaaa" --arg target "esp32c6" --arg sha256 "$firmware_sha256" \
-            '{version: $version, url: $url, model: $model, target: $target, sha256: $sha256}' > manifest.json
-          if git diff --quiet -- manifest.json; then
-            echo "Manifest already points to this release."
+          jq -n --arg version "$version" --arg url "$binary_url" \
+            --arg model "$model" --arg target "$target" --arg sha256 "$firmware_sha256" \
+            '{version: $version, url: $url, model: $model, target: $target, sha256: $sha256}' > "$manifest_file"
+          if git diff --quiet -- "$manifest_file"; then
+            echo "Manifest $manifest_file already points to this release."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add manifest.json
-          git commit -m "Update OTA manifest to ${version}"
+          git add "$manifest_file"
+          git commit -m "Update ${target} OTA manifest to ${version}"
           git push origin HEAD:main

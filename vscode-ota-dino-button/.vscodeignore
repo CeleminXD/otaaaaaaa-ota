@@ -1,0 +1,7 @@
+.gitignore
+.vscodeignore
+chromium-sprite.png
+dino-reference.png
+sample-crop.png
+dino-preview.png
+build_icon_font.py

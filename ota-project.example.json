@@ -1,0 +1,10 @@
+{
+  "githubRepository": "OWNER/PRODUCT-OTA",
+  "manifestFile": "manifest-esp32c3.json",
+  "releaseTagPrefix": "esp32c3-v",
+  "assetNamePattern": "{model}-{target}-v{version}.bin",
+  "target": "esp32c3",
+  "requireRollback": true,
+  "requireSignedFirmware": true,
+  "manifestConfigKey": "CONFIG_HI_OTA_MANIFEST_URL"
+}

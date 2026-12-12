@@ -1,18 +1,16 @@
 [CmdletBinding()]
 param(
-    [string]$EspProjectPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'otaaaaaaa'),
-    [string]$GitHubRepository = 'CeleminXD/otaaaaaaa-ota',
-    [ValidateRange(1, 30)]
-    [int]$ActionTimeoutMinutes = 5
+    [string]$EspProjectPath = (Get-Location).Path,
+    [string]$ProductConfigPath,
+    [string]$GitHubRepository,
+    [ValidateRange(1, 30)] [int]$ActionTimeoutMinutes = 5
 )
 
 $ErrorActionPreference = 'Stop'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Get-SemanticVersion([string]$Value) {
-    if ($Value -notmatch '^v?(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$') {
-        return $null
-    }
+    if ($Value -notmatch '^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$') { return $null }
     return [System.Version]::Parse("$($Matches[1]).$($Matches[2]).$($Matches[3])")
 }
 
@@ -22,14 +20,22 @@ function Test-PathWithinDirectory([string]$FilePath, [string]$DirectoryPath) {
     return $fileFullPath.StartsWith($directoryFullPath, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
-function Get-RemoteManifest([string]$GhPath, [string]$Repository) {
-    $response = & $GhPath api "repos/$Repository/contents/manifest.json" 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "No se pudo leer manifest.json de GitHub: $($response -join ' ')"
+function Get-RemoteManifest([string]$GhPath, [string]$Repository, [string]$FileName) {
+    try {
+        $response = & $GhPath api "repos/$Repository/contents/$FileName" 2>&1
+        $exitCode = $LASTEXITCODE
+    } catch {
+        $response = @($_.Exception.Message)
+        $exitCode = 1
+    }
+    if ($exitCode -ne 0) {
+        $message = $response -join ' '
+        if ($message -match '(?i)(not found|404)') { return $null }
+        throw "No se pudo leer $FileName de GitHub: $message"
     }
     $apiObject = ConvertFrom-Json -InputObject ($response -join [Environment]::NewLine)
     if ($apiObject.encoding -ne 'base64' -or [string]::IsNullOrWhiteSpace($apiObject.content)) {
-        throw 'GitHub devolvió un manifiesto vacío o con formato inesperado.'
+        throw "GitHub devolvió $FileName vacío o con formato inesperado."
     }
     $jsonText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($apiObject.content))
     return ConvertFrom-Json -InputObject $jsonText
@@ -45,56 +51,95 @@ function Get-IdfPythonEnvironment([string[]]$ToolsRoots) {
             $pythonExe = Join-Path $environment.FullName 'Scripts\python.exe'
             if (-not (Test-Path -LiteralPath $pythonExe -PathType Leaf)) { continue }
             & $pythonExe -c $pythonCode 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                return [pscustomobject]@{ ToolsRoot = $root; Python = $pythonExe }
-            }
+            if ($LASTEXITCODE -eq 0) { return [pscustomobject]@{ ToolsRoot = $root; Python = $pythonExe } }
         }
     }
     return $null
 }
 
+function Get-AssetName([string]$Pattern, [string]$ModelName, [string]$TargetName, [string]$VersionText) {
+    return $Pattern.Replace('{model}', $ModelName).Replace('{target}', $TargetName).Replace('{version}', $VersionText)
+}
+
 $projectPath = (Resolve-Path -LiteralPath $EspProjectPath).Path
 $otaRepositoryPath = $PSScriptRoot
-$versionFile = Join-Path $projectPath 'version.txt'
+$descriptionPath = Join-Path $projectPath 'build\project_description.json'
 $sdkconfigPath = Join-Path $projectPath 'sdkconfig'
-$packageScript = Join-Path $otaRepositoryPath 'package-release.ps1'
-if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) { throw "No existe version.txt en $projectPath" }
-if (-not (Test-Path -LiteralPath $sdkconfigPath -PathType Leaf)) { throw "No existe sdkconfig en $projectPath" }
-if (-not (Test-Path -LiteralPath $packageScript -PathType Leaf)) { throw "No se encontró $packageScript" }
+$versionFile = Join-Path $projectPath 'version.txt'
+if (-not (Test-Path -LiteralPath $descriptionPath -PathType Leaf)) { throw 'Compila el proyecto una vez para generar build/project_description.json.' }
+if (-not (Test-Path -LiteralPath $sdkconfigPath -PathType Leaf)) { throw "No existe sdkconfig en $projectPath." }
+$description = Get-Content -LiteralPath $descriptionPath -Raw | ConvertFrom-Json
+$model = [string]$description.project_name
+$target = [string]$description.target
+if ($model -notmatch '^[A-Za-z0-9_.-]{1,31}$' -or $target -notmatch '^esp32[a-z0-9]+$') {
+    throw "No pude identificar un proyecto ESP-IDF válido (modelo '$model', destino '$target')."
+}
+
+if ([string]::IsNullOrWhiteSpace($ProductConfigPath)) { $ProductConfigPath = Join-Path $projectPath '.ota-publisher.json' }
+if (-not (Test-Path -LiteralPath $ProductConfigPath -PathType Leaf)) {
+    throw "Este proyecto aún no está configurado para publicación OTA. Falta $ProductConfigPath. Primero habilita particiones OTA A/B, rollback y el cliente OTA del firmware; luego define aquí el repositorio y manifiesto del producto."
+}
+$product = Get-Content -LiteralPath $ProductConfigPath -Raw | ConvertFrom-Json
+foreach ($requiredProperty in @('githubRepository', 'manifestFile', 'releaseTagPrefix', 'assetNamePattern', 'target')) {
+    if ([string]::IsNullOrWhiteSpace([string]$product.$requiredProperty)) { throw "Falta '$requiredProperty' en $ProductConfigPath." }
+}
+if ([string]$product.target -cne $target) { throw "El perfil OTA es para $($product.target), pero el proyecto compilado es $target." }
+if ($product.githubRepository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'githubRepository debe tener formato OWNER/REPOSITORY.' }
+if ([string]$product.manifestFile -notmatch '^[A-Za-z0-9_.-]+\.json$') { throw 'manifestFile debe ser un nombre .json sin rutas.' }
+if ([string]$product.releaseTagPrefix -notmatch '^[A-Za-z0-9_.-]+$') { throw 'releaseTagPrefix contiene caracteres no permitidos.' }
+if ([string]$product.assetNamePattern -notmatch '^[A-Za-z0-9_.{}-]+\.bin$') { throw 'assetNamePattern debe producir un nombre .bin sin rutas.' }
+
+if ([string]::IsNullOrWhiteSpace($GitHubRepository)) { $GitHubRepository = [string]$product.githubRepository }
+if ($GitHubRepository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'GitHubRepository debe tener formato OWNER/REPOSITORY.' }
+$manifestFile = [string]$product.manifestFile
+$tagPrefix = [string]$product.releaseTagPrefix
+$manifestUrl = "https://raw.githubusercontent.com/$GitHubRepository/main/$manifestFile"
+if ($manifestUrl.Length -ge 200) { throw 'La URL del manifiesto excede el límite OTA de 200 caracteres.' }
 
 $sdkconfigText = [System.IO.File]::ReadAllText($sdkconfigPath)
-$signingKeyMatch = [regex]::Match($sdkconfigText, '(?m)^CONFIG_SECURE_BOOT_SIGNING_KEY="([^"]+)"\s*$')
-if (-not $signingKeyMatch.Success) { throw 'sdkconfig no define una clave privada de firma para las imágenes OTA.' }
-$signingKeyText = $signingKeyMatch.Groups[1].Value.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
-if ([System.IO.Path]::IsPathRooted($signingKeyText)) {
-    $signingKeyCandidate = [System.IO.Path]::GetFullPath($signingKeyText)
-} else {
-    $signingKeyCandidate = [System.IO.Path]::GetFullPath((Join-Path $projectPath $signingKeyText))
+if ($product.requireRollback -eq $true) {
+    foreach ($key in @('CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE', 'CONFIG_APP_ROLLBACK_ENABLE')) {
+        if ($sdkconfigText -notmatch "(?m)^$key=y\s*$") { throw "La publicación se detuvo: $key debe estar habilitado para este producto OTA." }
+    }
 }
-if (-not (Test-Path -LiteralPath $signingKeyCandidate -PathType Leaf)) {
-    throw "No existe la clave de firma configurada: $signingKeyCandidate"
+if (-not [string]::IsNullOrWhiteSpace([string]$product.manifestConfigKey)) {
+    $keyPattern = '(?m)^' + [regex]::Escape([string]$product.manifestConfigKey) + '="([^"]*)"\s*$'
+    $manifestSetting = [regex]::Match($sdkconfigText, $keyPattern)
+    if (-not $manifestSetting.Success -or $manifestSetting.Groups[1].Value -cne $manifestUrl) {
+        throw "Configura $($product.manifestConfigKey) en menuconfig como $manifestUrl y vuelve a compilar."
+    }
 }
-if ((Test-PathWithinDirectory $signingKeyCandidate $projectPath) -or
-    (Test-PathWithinDirectory $signingKeyCandidate $otaRepositoryPath)) {
-    throw 'La clave privada debe estar fuera de los proyectos ESP y OTA; no se permite empaquetarla o subirla por error.'
-}
-Write-Host "Clave de firma verificada fuera de los repositorios: $signingKeyCandidate"
 
-# La terminal ESP-IDF puede tener HOME propio; fija la carpeta estándar de gh si contiene la sesión.
+if ($product.requireSignedFirmware -eq $true) {
+    $signingKeyMatch = [regex]::Match($sdkconfigText, '(?m)^CONFIG_SECURE_BOOT_SIGNING_KEY="([^"]+)"\s*$')
+    if ($sdkconfigText -notmatch '(?m)^CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=y\s*$' -or -not $signingKeyMatch.Success) {
+        throw 'Este producto requiere imágenes firmadas y sdkconfig no configura la firma de Secure Boot.'
+    }
+    $signingKeyText = $signingKeyMatch.Groups[1].Value.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
+    if ([System.IO.Path]::IsPathRooted($signingKeyText)) { $signingKeyCandidate = [System.IO.Path]::GetFullPath($signingKeyText) }
+    else { $signingKeyCandidate = [System.IO.Path]::GetFullPath((Join-Path $projectPath $signingKeyText)) }
+    if (-not (Test-Path -LiteralPath $signingKeyCandidate -PathType Leaf)) { throw "No existe la clave de firma configurada: $signingKeyCandidate" }
+    if ((Test-PathWithinDirectory $signingKeyCandidate $projectPath) -or (Test-PathWithinDirectory $signingKeyCandidate $otaRepositoryPath)) {
+        throw 'La clave privada debe permanecer fuera de los proyectos ESP y OTA.'
+    }
+    Write-Host "Clave de firma verificada fuera de los repositorios: $signingKeyCandidate"
+}
+
+if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) { throw "Crea version.txt en el proyecto con versión MAJOR.MINOR.PATCH: $versionFile" }
+$packageScript = Join-Path $otaRepositoryPath 'package-release.ps1'
+if (-not (Test-Path -LiteralPath $packageScript -PathType Leaf)) { throw "No se encontró $packageScript" }
+
+# Usa la sesión de GitHub CLI del usuario incluso cuando se ejecuta desde la terminal ESP-IDF.
 if (-not $env:GH_CONFIG_DIR) {
     $standardGhConfig = Join-Path $env:APPDATA 'GitHub CLI'
-    if (Test-Path -LiteralPath (Join-Path $standardGhConfig 'hosts.yml') -PathType Leaf) {
-        $env:GH_CONFIG_DIR = $standardGhConfig
-    }
+    if (Test-Path -LiteralPath (Join-Path $standardGhConfig 'hosts.yml') -PathType Leaf) { $env:GH_CONFIG_DIR = $standardGhConfig }
 }
 $portableGh = Join-Path $env:LOCALAPPDATA 'Programs\GitHubCLI\bin\gh.exe'
 $ghCandidates = @()
 if (Test-Path -LiteralPath $portableGh -PathType Leaf) { $ghCandidates += $portableGh }
-$pathGh = Get-Command gh.exe -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source } | Where-Object { $_ }
-$ghCandidates = @($ghCandidates + $pathGh | Select-Object -Unique)
-if ($ghCandidates.Count -eq 0) {
-    throw 'Falta GitHub CLI. Instálalo desde https://cli.github.com/ y vuelve a ejecutar.'
-}
+$ghCandidates += Get-Command gh.exe -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source } | Where-Object { $_ }
+$ghCandidates = @($ghCandidates | Select-Object -Unique)
+if ($ghCandidates.Count -eq 0) { throw 'Falta GitHub CLI. Instálalo desde https://cli.github.com/.' }
 
 $owner = ($GitHubRepository -split '/', 2)[0]
 $ghPath = $null
@@ -105,101 +150,72 @@ foreach ($candidateGh in $ghCandidates) {
     try {
         $candidateAccountResult = & $candidateGh api user --jq .login 2>$null
         $candidateExitCode = $LASTEXITCODE
-    }
-    catch {
-        # Windows PowerShell convierte stderr de ejecutables nativos en excepciones.
-        $candidateAccountResult = @()
-        $candidateExitCode = 1
-    }
+    } catch { $candidateAccountResult = @(); $candidateExitCode = 1 }
     if ($candidateExitCode -ne 0) { continue }
-
     $candidateAccount = ($candidateAccountResult -join '').Trim()
-    if ([string]::IsNullOrWhiteSpace($candidateAccount)) { continue }
-    if ($candidateAccount -ceq $owner) {
-        $ghPath = $candidateGh
-        $account = $candidateAccount
-        break
-    }
-    if (-not $wrongAccount) {
-        $wrongGhPath = $candidateGh
-        $wrongAccount = $candidateAccount
-    }
+    if ($candidateAccount -ceq $owner) { $ghPath = $candidateGh; $account = $candidateAccount; break }
+    if ($candidateAccount -and -not $wrongAccount) { $wrongGhPath = $candidateGh; $wrongAccount = $candidateAccount }
 }
-
 if (-not $ghPath) {
-    if ($wrongAccount) {
-        throw "GitHub CLI usa la cuenta '$wrongAccount'. Cambia a '$owner' con: & '$wrongGhPath' auth switch --user $owner"
-    }
+    if ($wrongAccount) { throw "GitHub CLI usa '$wrongAccount'; cambia a '$owner' con: & '$wrongGhPath' auth switch --user $owner" }
     $ghPath = $ghCandidates[0]
-    throw "Autoriza GitHub CLI como '$owner' una vez con: & '$ghPath' auth login --hostname github.com --web --git-protocol https"
+    throw "Autoriza GitHub CLI como '$owner' con: & '$ghPath' auth login --hostname github.com --web --git-protocol https"
 }
 
 $remoteWorkflowResult = & $ghPath api "repos/$GitHubRepository/contents/.github/workflows/publish-manifest.yml?ref=main" 2>&1
-if ($LASTEXITCODE -ne 0) {
-    throw "No se pudo verificar el workflow OTA remoto: $($remoteWorkflowResult -join ' ')"
-}
+if ($LASTEXITCODE -ne 0) { throw "No se pudo verificar el workflow OTA remoto: $($remoteWorkflowResult -join ' ')" }
 $remoteWorkflowObject = ConvertFrom-Json -InputObject ($remoteWorkflowResult -join [Environment]::NewLine)
-if ($remoteWorkflowObject.encoding -ne 'base64' -or [string]::IsNullOrWhiteSpace($remoteWorkflowObject.content)) {
-    throw 'GitHub devolvió el workflow OTA vacío o con formato inesperado.'
-}
+if ($remoteWorkflowObject.encoding -ne 'base64' -or [string]::IsNullOrWhiteSpace($remoteWorkflowObject.content)) { throw 'GitHub devolvió el workflow OTA vacío.' }
 $remoteWorkflowText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($remoteWorkflowObject.content))
-foreach ($requiredWorkflowMarker in @('checksum_name', 'sha256sum', 'expected_sha256', '--arg model', '--arg target')) {
-    if (-not $remoteWorkflowText.Contains($requiredWorkflowMarker)) {
-        throw 'El workflow remoto aún no valida el archivo .sha256 y los metadatos del manifiesto. Sube primero los cambios del repositorio OTA; no se publicará una versión.'
-    }
+foreach ($marker in @('ota-release.json', 'manifest_file', 'firmware_sha256', 'release_tag_prefix')) {
+    if (-not $remoteWorkflowText.Contains($marker)) { throw 'El workflow remoto aún no soporta metadatos por producto; sincroniza primero el repositorio OTA.' }
 }
 
-$releaseListResult = & $ghPath release list --repo $GitHubRepository --exclude-drafts --exclude-pre-releases --limit 100 --json tagName 2>&1
-if ($LASTEXITCODE -ne 0) {
-    throw "No se pudieron consultar los Releases: $($releaseListResult -join ' ')"
-}
-$releaseList = ConvertFrom-Json -InputObject ($releaseListResult -join [Environment]::NewLine)
+$releaseListRaw = & $ghPath release list --repo $GitHubRepository --exclude-drafts --exclude-pre-releases --limit 100 --json tagName 2>&1
+if ($LASTEXITCODE -ne 0) { throw "No se pudieron consultar los Releases: $($releaseListRaw -join ' ')" }
+$releaseList = ConvertFrom-Json -InputObject ($releaseListRaw -join [Environment]::NewLine)
 $latestReleaseVersion = $null
 foreach ($release in @($releaseList)) {
-    $candidate = Get-SemanticVersion ([string]$release.tagName)
-    if ($candidate -and (-not $latestReleaseVersion -or $candidate -gt $latestReleaseVersion)) {
-        $latestReleaseVersion = $candidate
-    }
+    $releaseTag = [string]$release.tagName
+    if (-not $releaseTag.StartsWith($tagPrefix, [System.StringComparison]::Ordinal)) { continue }
+    $candidate = Get-SemanticVersion $releaseTag.Substring($tagPrefix.Length)
+    if ($candidate -and (-not $latestReleaseVersion -or $candidate -gt $latestReleaseVersion)) { $latestReleaseVersion = $candidate }
 }
-if (-not $latestReleaseVersion) { throw 'No se encontró un Release estable con etiqueta MAJOR.MINOR.PATCH.' }
-
-$currentManifest = Get-RemoteManifest -GhPath $ghPath -Repository $GitHubRepository
-$manifestVersion = Get-SemanticVersion ([string]$currentManifest.version)
-if (-not $manifestVersion) { throw "La versión del manifiesto no es válida: $($currentManifest.version)" }
-if ($manifestVersion -ne $latestReleaseVersion) {
-    throw "GitHub está desincronizado: último Release $latestReleaseVersion, manifiesto $manifestVersion. Corrige primero la ejecución de Actions; no publicaré otra versión aún."
+$currentManifest = Get-RemoteManifest -GhPath $ghPath -Repository $GitHubRepository -FileName $manifestFile
+$manifestVersion = $null
+if ($currentManifest) {
+    $manifestVersion = Get-SemanticVersion ([string]$currentManifest.version)
+    if (-not $manifestVersion) { throw "La versión de $manifestFile no es válida: $($currentManifest.version)" }
 }
+if ($latestReleaseVersion -and (-not $manifestVersion -or $manifestVersion -ne $latestReleaseVersion)) {
+    throw "GitHub está desincronizado para ${target}: último Release $latestReleaseVersion, manifiesto $($currentManifest.version). Corrige Actions antes de publicar."
+}
+if (-not $latestReleaseVersion -and $manifestVersion) { throw "Existe $manifestFile sin un Release correspondiente; revisa Actions antes de publicar." }
 
 $currentVersionText = (Get-Content -LiteralPath $versionFile -Raw).Trim()
 $currentProjectVersion = Get-SemanticVersion $currentVersionText
 if (-not $currentProjectVersion) { throw "version.txt debe ser MAJOR.MINOR.PATCH; contiene '$currentVersionText'." }
-if ($currentProjectVersion -gt $latestReleaseVersion) {
-    $version = $currentProjectVersion.ToString(3)
-} else {
-    if ($latestReleaseVersion.Build -ge [int]::MaxValue) { throw 'El número de parche alcanzó el límite permitido.' }
+if (-not $latestReleaseVersion -or $currentProjectVersion -gt $latestReleaseVersion) { $version = $currentProjectVersion.ToString(3) }
+else {
+    if ($latestReleaseVersion.Build -ge [int]::MaxValue) { throw 'El número de parche alcanzó el límite.' }
     $version = ([System.Version]::new($latestReleaseVersion.Major, $latestReleaseVersion.Minor, $latestReleaseVersion.Build + 1)).ToString(3)
 }
-$tag = "v$version"
-$assetName = "otaaaaaaa-v$version.bin"
+$tag = "$tagPrefix$version"
+$assetName = Get-AssetName -Pattern ([string]$product.assetNamePattern) -ModelName $model -TargetName $target -VersionText $version
+if ($assetName -notmatch '^[A-Za-z0-9_.-]+\.bin$') { throw "El patrón produjo un nombre de binario no válido: $assetName" }
 $checksumAssetName = "$assetName.sha256"
+$metadataAssetName = 'ota-release.json'
 $expectedAssetUrl = "https://github.com/$GitHubRepository/releases/download/$tag/$assetName"
-if ($expectedAssetUrl.Length -ge 200) { throw 'La URL del firmware supera el límite del componente OTA.' }
+if ($expectedAssetUrl.Length -ge 200) { throw 'La URL del firmware excede el límite OTA de 200 caracteres.' }
 
 $existingReleaseResult = @()
 $existingReleaseCode = 1
-try {
-    $existingReleaseResult = & $ghPath release view $tag --repo $GitHubRepository --json isDraft,tagName 2>$null
-    $existingReleaseCode = $LASTEXITCODE
-} catch {
-    # PowerShell 5.1 may promote gh's expected "release not found" stderr to a terminating error.
-    # Treat it as absence; any unexpected failure will be caught by release creation later.
-    $existingReleaseResult = @()
-    $existingReleaseCode = 1
-}
+try { $existingReleaseResult = & $ghPath release view $tag --repo $GitHubRepository --json isDraft,tagName 2>$null; $existingReleaseCode = $LASTEXITCODE }
+catch { $existingReleaseResult = @(); $existingReleaseCode = 1 }
 $resumeDraft = $false
 if ($existingReleaseCode -eq 0) {
     $existingRelease = ConvertFrom-Json -InputObject ($existingReleaseResult -join [Environment]::NewLine)
-    if (-not $existingRelease.isDraft) { throw "El Release $tag ya está publicado. Actualiza primero el manifiesto." }
+    if (-not $existingRelease.isDraft) { throw "El Release $tag ya está publicado; sincroniza primero el manifiesto." }
     $resumeDraft = $true
 }
 
@@ -208,19 +224,16 @@ $versionFileChanged = $currentVersionText -cne $version
 if ($versionFileChanged) {
     [System.IO.File]::WriteAllText($versionFile, "$version`r`n", $utf8NoBom)
     Write-Host "Versión del proyecto: $currentVersionText -> $version"
-} else {
-    Write-Host "Versión del proyecto: $version"
-}
+} else { Write-Host "Versión del proyecto: $version" }
 
 $releasePublished = $false
 try {
-    $idfPathCandidates = @($env:IDF_PATH, 'C:\esp\v5.4.4\esp-idf')
+    $idfPathCandidates = @([string]$description.idf_path, $env:IDF_PATH, 'C:\esp\v5.4.4\esp-idf')
     $idfPath = $idfPathCandidates | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'export.ps1') -PathType Leaf) } | Select-Object -First 1
-    if (-not $idfPath) { throw 'No encontré ESP-IDF. Configura IDF_PATH o instala ESP-IDF 5.4.4.' }
-
-    $toolsCandidates = @($env:IDF_TOOLS_PATH, 'C:\idf-tools', 'C:\Espressif')
+    if (-not $idfPath) { throw 'No encontré ESP-IDF. Configura IDF_PATH o abre el terminal ESP-IDF.' }
+    $toolsCandidates = @($env:IDF_TOOLS_PATH, 'C:\Espressif', 'C:\idf-tools', (Join-Path $env:USERPROFILE '.espressif'))
     $idfPython = Get-IdfPythonEnvironment -ToolsRoots $toolsCandidates
-    if (-not $idfPython) { throw 'No encontré un entorno Python completo para ESP-IDF 5.4.' }
+    if (-not $idfPython) { throw 'No encontré el entorno Python de ESP-IDF requerido.' }
     $env:IDF_PATH = $idfPath
     $env:IDF_TOOLS_PATH = $idfPython.ToolsRoot
 
@@ -235,7 +248,7 @@ try {
             if ($pythonCacheLine) {
                 $configuredPython = $pythonCacheLine -replace '^PYTHON:FILEPATH=', ''
                 if (-not [string]::Equals([System.IO.Path]::GetFullPath($configuredPython), [System.IO.Path]::GetFullPath($activePython), [System.StringComparison]::OrdinalIgnoreCase)) {
-                    Write-Host 'El caché de compilación usa otro Python; limpiando solo los artefactos de build.'
+                    Write-Host 'El caché usa otro Python; limpiando solo los artefactos build.'
                     idf.py fullclean
                     if ($LASTEXITCODE -ne 0) { throw "idf.py fullclean falló ($LASTEXITCODE)." }
                 }
@@ -245,117 +258,98 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "idf.py reconfigure falló ($LASTEXITCODE)." }
         idf.py build
         if ($LASTEXITCODE -ne 0) { throw "idf.py build falló ($LASTEXITCODE)." }
-    } finally {
-        Pop-Location
-    }
+    } finally { Pop-Location }
 
-    $descriptionPath = Join-Path $projectPath 'build\project_description.json'
-    $description = Get-Content -LiteralPath $descriptionPath -Raw | ConvertFrom-Json
-    if ([string]$description.project_version -cne $version) {
-        throw "El firmware compilado dice versión $($description.project_version), no $version."
+    $builtDescription = Get-Content -LiteralPath $descriptionPath -Raw | ConvertFrom-Json
+    if ([string]$builtDescription.project_version -cne $version) { throw "El binario dice versión $($builtDescription.project_version), no $version." }
+    if ([string]$builtDescription.project_name -cne $model -or [string]$builtDescription.target -cne $target) { throw 'El proyecto o chip cambió durante la compilación; cancelo la publicación.' }
+    $sdkconfigText = [System.IO.File]::ReadAllText($sdkconfigPath)
+    if (-not [string]::IsNullOrWhiteSpace([string]$product.manifestConfigKey)) {
+        $keyPattern = '(?m)^' + [regex]::Escape([string]$product.manifestConfigKey) + '="([^"]*)"\s*$'
+        $manifestSetting = [regex]::Match($sdkconfigText, $keyPattern)
+        if (-not $manifestSetting.Success -or $manifestSetting.Groups[1].Value -cne $manifestUrl) { throw 'La configuración OTA cambió durante la compilación; revisa el manifiesto del proyecto.' }
     }
-    $binaryPath = Join-Path $projectPath 'build\otaaaaaaa.bin'
-    if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf) -or (Get-Item -LiteralPath $binaryPath).Length -eq 0) {
-        throw 'La compilación no generó build\otaaaaaaa.bin.'
-    }
+    $binaryPath = Join-Path $projectPath ("build\$model.bin")
+    if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf) -or (Get-Item -LiteralPath $binaryPath).Length -eq 0) { throw "No se generó $binaryPath." }
 
-    & $packageScript -EspProjectPath $projectPath -Version $version -GitHubRepository $GitHubRepository
+    & $packageScript -EspProjectPath $projectPath -Version $version -GitHubRepository $GitHubRepository -ManifestFile $manifestFile -ReleaseTag $tag -ReleaseTagPrefix $tagPrefix -AssetName $assetName
     if ($LASTEXITCODE -ne 0) { throw "El empaquetador falló ($LASTEXITCODE)." }
-    $assetPath = Join-Path $otaRepositoryPath "dist\$assetName"
-    if (-not (Test-Path -LiteralPath $assetPath -PathType Leaf) -or (Get-Item -LiteralPath $assetPath).Length -eq 0) {
-        throw "No se generó el asset $assetPath."
-    }
-    $checksumPath = Join-Path $otaRepositoryPath "dist\$checksumAssetName"
-    if (-not (Test-Path -LiteralPath $checksumPath -PathType Leaf)) {
-        throw "No se generó el checksum $checksumPath."
-    }
-    $localManifestPath = Join-Path $otaRepositoryPath 'dist\manifest.json'
-    $localManifest = Get-Content -LiteralPath $localManifestPath -Raw | ConvertFrom-Json
+    $distPath = Join-Path $otaRepositoryPath 'dist'
+    $assetPath = Join-Path $distPath $assetName
+    $checksumPath = Join-Path $distPath $checksumAssetName
+    $metadataPath = Join-Path $distPath $metadataAssetName
+    foreach ($path in @($assetPath, $checksumPath, $metadataPath)) { if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "No se generó el asset $path." } }
+    $localManifest = Get-Content -LiteralPath (Join-Path $distPath $manifestFile) -Raw | ConvertFrom-Json
+    $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
     $localChecksum = (Get-Content -LiteralPath $checksumPath -Raw).Trim()
-    if ([string]$localManifest.version -cne $version -or
-        [string]$localManifest.url -cne $expectedAssetUrl -or
-        [string]$localManifest.model -cne 'otaaaaaaa' -or
-        [string]$localManifest.target -cne 'esp32c6' -or
-        [string]$localManifest.sha256 -notmatch '^[A-Fa-f0-9]{64}$' -or
-        $localChecksum -cne [string]$localManifest.sha256) {
-        throw 'El manifiesto local no valida versión, URL, modelo, destino ESP32-C6 y SHA-256 del binario.'
+    if ([string]$localManifest.version -cne $version -or [string]$localManifest.url -cne $expectedAssetUrl -or
+        [string]$localManifest.model -cne $model -or [string]$localManifest.target -cne $target -or
+        [string]$localManifest.sha256 -notmatch '^[A-Fa-f0-9]{64}$' -or $localChecksum -cne [string]$localManifest.sha256 -or
+        [string]$metadata.release_tag -cne $tag -or [string]$metadata.manifest_file -cne $manifestFile) {
+        throw 'El manifiesto o metadata local no coincide con la versión, modelo, destino y checksum del binario.'
     }
 
     if (-not $resumeDraft) {
-        & $ghPath release create $tag $assetPath $checksumPath --draft --repo $GitHubRepository --title "Firmware OTA $tag" --notes "Firmware ESP32-C6 $tag, compilado desde Visual Studio Code." --target main
+        & $ghPath release create $tag $assetPath $checksumPath $metadataPath --draft --repo $GitHubRepository --title "$model $target OTA $tag" --notes "Firmware $model para $target, compilado desde VS Code." --target main
         if ($LASTEXITCODE -ne 0) { throw "No se pudo crear el borrador del Release $tag." }
     } else {
-        Write-Host "Reanudando el borrador existente $tag y reemplazando su binario."
-        & $ghPath release upload $tag $assetPath $checksumPath --clobber --repo $GitHubRepository
-        if ($LASTEXITCODE -ne 0) { throw "No se pudo cargar el binario en el borrador $tag." }
+        Write-Host "Reanudando el borrador $tag y reemplazando sus assets."
+        & $ghPath release upload $tag $assetPath $checksumPath $metadataPath --clobber --repo $GitHubRepository
+        if ($LASTEXITCODE -ne 0) { throw "No se pudieron cargar los assets del borrador $tag." }
     }
-
-    $draftViewRaw = & $ghPath release view $tag --repo $GitHubRepository --json isDraft,assets 2>&1
+    $draftRaw = & $ghPath release view $tag --repo $GitHubRepository --json isDraft,assets 2>&1
     if ($LASTEXITCODE -ne 0) { throw "No se pudo verificar el borrador $tag." }
-    $draftView = ConvertFrom-Json -InputObject ($draftViewRaw -join [Environment]::NewLine)
-    $binaryAsset = @($draftView.assets) | Where-Object { $_.name -ceq $assetName } | Select-Object -First 1
-    $checksumAsset = @($draftView.assets) | Where-Object { $_.name -ceq $checksumAssetName } | Select-Object -First 1
-    if (-not $draftView.isDraft -or
-        -not $binaryAsset -or [long]$binaryAsset.size -ne (Get-Item -LiteralPath $assetPath).Length -or
-        -not $checksumAsset -or [long]$checksumAsset.size -ne (Get-Item -LiteralPath $checksumPath).Length) {
-        throw "El borrador $tag no contiene el binario y su checksum completos. No se publicará."
+    $draft = ConvertFrom-Json -InputObject ($draftRaw -join [Environment]::NewLine)
+    $assetChecks = @(
+        @{ Name = $assetName; Path = $assetPath },
+        @{ Name = $checksumAssetName; Path = $checksumPath },
+        @{ Name = $metadataAssetName; Path = $metadataPath }
+    )
+    if (-not $draft.isDraft) { throw "El Release $tag dejó de ser borrador antes de la validación." }
+    foreach ($check in $assetChecks) {
+        $found = @($draft.assets) | Where-Object { $_.name -ceq $check.Name } | Select-Object -First 1
+        if (-not $found -or [long]$found.size -ne (Get-Item -LiteralPath $check.Path).Length) { throw "El borrador no contiene $($check.Name) completo." }
     }
 
     $releaseStarted = [DateTimeOffset]::UtcNow
     & $ghPath release edit $tag --repo $GitHubRepository --draft=false --latest
     if ($LASTEXITCODE -ne 0) {
-        $afterPublishRaw = & $ghPath release view $tag --repo $GitHubRepository --json isDraft 2>$null
-        if ($LASTEXITCODE -ne 0 -or (ConvertFrom-Json -InputObject ($afterPublishRaw -join [Environment]::NewLine)).isDraft) {
-            throw "No se pudo publicar el Release $tag. El binario queda en borrador para reintentar."
-        }
+        $afterPublish = & $ghPath release view $tag --repo $GitHubRepository --json isDraft 2>$null
+        if ($LASTEXITCODE -ne 0 -or (ConvertFrom-Json -InputObject ($afterPublish -join [Environment]::NewLine)).isDraft) { throw "No se pudo publicar $tag; el borrador queda para reintentar." }
     }
     $releasePublished = $true
-    Write-Host "Release $tag publicado. Esperando a que Actions actualice manifest.json..."
-
+    Write-Host "Release $tag publicado. Esperando validación del manifiesto $manifestFile..."
     $deadline = [DateTimeOffset]::UtcNow.AddMinutes($ActionTimeoutMinutes)
     $workflowRun = $null
     while ([DateTimeOffset]::UtcNow -lt $deadline) {
         $runsRaw = & $ghPath api "repos/$GitHubRepository/actions/workflows/publish-manifest.yml/runs?event=release&per_page=20" 2>&1
-        if ($LASTEXITCODE -ne 0) { throw "No se pudieron consultar las ejecuciones de Actions: $($runsRaw -join ' ')" }
+        if ($LASTEXITCODE -ne 0) { throw "No se pudieron consultar Actions: $($runsRaw -join ' ')" }
         $runs = ConvertFrom-Json -InputObject ($runsRaw -join [Environment]::NewLine)
-        $workflowRun = @($runs.workflow_runs) |
-            Where-Object { $_.event -eq 'release' -and (([DateTime]$_.created_at).ToUniversalTime() -ge $releaseStarted.UtcDateTime.AddMinutes(-2)) } |
-            Sort-Object -Property created_at -Descending |
-            Select-Object -First 1
+        $workflowRun = @($runs.workflow_runs) | Where-Object { $_.event -eq 'release' -and (([DateTime]$_.created_at).ToUniversalTime() -ge $releaseStarted.UtcDateTime.AddMinutes(-2)) } | Sort-Object created_at -Descending | Select-Object -First 1
         if ($workflowRun -and $workflowRun.status -eq 'completed') {
-            if ($workflowRun.conclusion -ne 'success') {
-                throw "Falló el workflow OTA: $($workflowRun.html_url). El manifiesto anterior sigue activo."
-            }
+            if ($workflowRun.conclusion -ne 'success') { throw "Falló Actions: $($workflowRun.html_url). El manifiesto anterior sigue activo." }
             break
         }
         Start-Sleep -Seconds 5
     }
-    if (-not $workflowRun -or $workflowRun.status -ne 'completed') {
-        throw "Release publicado; Actions sigue en curso o no inició. Revisa https://github.com/$GitHubRepository/actions/workflows/publish-manifest.yml"
+    if (-not $workflowRun -or $workflowRun.status -ne 'completed') { throw "Release publicado; Actions sigue en curso. Revisa https://github.com/$GitHubRepository/actions/workflows/publish-manifest.yml" }
+    $updatedManifest = Get-RemoteManifest -GhPath $ghPath -Repository $GitHubRepository -FileName $manifestFile
+    if (-not $updatedManifest -or [string]$updatedManifest.version -cne $version -or [string]$updatedManifest.url -cne $expectedAssetUrl -or
+        [string]$updatedManifest.model -cne $model -or [string]$updatedManifest.target -cne $target -or [string]$updatedManifest.sha256 -cne [string]$localManifest.sha256) {
+        throw "Actions terminó, pero $manifestFile no apunta a $tag. Revisa el workflow remoto."
     }
-
-    $updatedManifest = Get-RemoteManifest -GhPath $ghPath -Repository $GitHubRepository
-    if ([string]$updatedManifest.version -cne $version -or
-        [string]$updatedManifest.url -cne $expectedAssetUrl -or
-        [string]$updatedManifest.model -cne [string]$localManifest.model -or
-        [string]$updatedManifest.target -cne [string]$localManifest.target -or
-        [string]$updatedManifest.sha256 -cne [string]$localManifest.sha256) {
-        throw "Actions terminó, pero manifest.json no apunta a $tag y $assetName. Revisa https://github.com/$GitHubRepository/actions/workflows/publish-manifest.yml"
-    }
-    Write-Host "Publicación completada: $tag"
-    Write-Host "Manifiesto confirmado: $expectedAssetUrl"
-    Write-Host 'El dispositivo descargará la actualización al iniciar o en su próxima revisión OTA automática.'
+    Write-Host "Publicación confirmada: $tag ($model / $target)."
+    Write-Host "Manifiesto confirmado: $manifestUrl"
+    Write-Host 'El ESP descargará esta versión al iniciar o en su próxima revisión OTA.'
 } catch {
     if ($versionFileChanged -and -not $releasePublished) {
         $tagExists = $false
-        $releaseProbe = & $ghPath release view $tag --repo $GitHubRepository --json isDraft 2>$null
+        $null = & $ghPath release view $tag --repo $GitHubRepository --json isDraft 2>$null
         if ($LASTEXITCODE -eq 0) { $tagExists = $true }
         if (-not $tagExists) {
             [System.IO.File]::WriteAllText($versionFile, $originalVersionContents, $utf8NoBom)
-            Write-Warning 'Falló el proceso antes de crear un Release; restauré version.txt.'
-        } else {
-            Write-Warning "Conservé version.txt porque existe el borrador $tag; puede reintentarse con el mismo comando."
-        }
+            Write-Warning 'Falló antes de crear un Release; restauré version.txt.'
+        } else { Write-Warning "Conservé version.txt porque el borrador $tag puede reintentarse." }
     }
     throw
 }

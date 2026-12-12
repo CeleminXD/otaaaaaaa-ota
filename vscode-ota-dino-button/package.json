@@ -1,0 +1,45 @@
+{
+  "name": "ota-dino-publisher",
+  "displayName": "OTA Dino Publisher",
+  "description": "A monochrome Chrome Dino button that runs the workspace OTA publishing task.",
+  "version": "1.0.9",
+  "publisher": "celeminxd",
+  "engines": {
+    "vscode": "^1.74.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:otaDino.publish"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "icons": {
+      "ota-dino": {
+        "description": "Dinosaurio pixelado para publicar firmware OTA",
+        "default": {
+          "fontPath": "./media/dino.woff",
+          "fontCharacter": "\\E001"
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "otaDino.publish",
+        "title": "OTA Dino: Publicar firmware"
+      }
+    ],
+    "configuration": {
+      "title": "OTA Dino Publisher",
+      "properties": {
+        "otaDino.publisherScriptPath": {
+          "type": "string",
+          "default": "",
+          "description": "Ruta a publish-ota.ps1. Si se deja vacía, el botón busca el publicador del repositorio OTA o permite seleccionarlo."
+        }
+      }
+    }
+  }
+}

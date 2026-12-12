@@ -1,55 +1,35 @@
-# Publicación OTA del ESP32
+# Publicador OTA para proyectos ESP-IDF
 
-Este repositorio aloja los Releases del firmware y el manifiesto que consultan los dispositivos. El proyecto ESP queda separado en `otaaaaaaa`.
+El botón del dinosaurio publica el proyecto ESP-IDF abierto. Detecta el workspace, ejecuta el publicador común y usa el perfil `.ota-publisher.json` de ese producto para elegir repositorio, chip, manifiesto, nombre del binario y serie de versiones.
 
-## Publicar desde VS Code
+## Usar el botón de VS Code
 
-1. Autoriza GitHub CLI una sola vez con la cuenta `CeleminXD`:
+1. Abre el proyecto ESP-IDF que quieres publicar.
+2. Pulsa el dinosaurio de la barra de estado.
+3. La primera vez, si no encuentra el publicador, selecciona `publish-ota.ps1` de este repositorio.
 
-   ```powershell
-   gh auth login --hostname github.com --web --git-protocol https
-   ```
+El botón compila el workspace activo, valida su perfil y crea/publica el Release. GitHub Actions verifica los metadatos y SHA-256 antes de actualizar el manifiesto del producto. Si el proyecto no tiene soporte OTA o un perfil válido, el proceso se detiene antes de crear el Release.
 
-2. En el proyecto ESP, abre la paleta de comandos (`Ctrl+Shift+P`) y selecciona **Tasks: Run Task** → **OTA: Publicar y actualizar firmware**.
-
-La tarea asigna la siguiente versión de parche, compila el firmware con ESP-IDF, valida y adjunta el `.bin` y su `.sha256` a un Release, lo publica y espera a que GitHub Actions verifique ambos y actualice `manifest.json`. También puedes ejecutarlo directamente:
+Para autorizar GitHub CLI una sola vez:
 
 ```powershell
-& 'C:\Users\USUARIO\otaaaaaaa-ota\publish-ota.ps1' -EspProjectPath 'C:\Users\USUARIO\otaaaaaaa'
+gh auth login --hostname github.com --web --git-protocol https
 ```
 
-La primera vez puede requerir aprobar el acceso de GitHub CLI en el navegador. El publicador comprueba que estés usando `CeleminXD` y que el Release y el manifiesto anterior estén sincronizados; si detecta un estado inconsistente, se detiene para no publicar una versión incorrecta.
+## Perfil por producto
 
-Antes de compilar, el publicador comprueba que la clave privada de firma exista y esté fuera de ambos repositorios. Mantén esa clave en almacenamiento privado y con copia de seguridad; nunca la subas a GitHub ni la incluyas en `dist`.
+Cada proyecto OTA debe tener un archivo `.ota-publisher.json` en su raíz. El perfil del ESP32-C6 está en el proyecto `otaaaaaaa` y mantiene `manifest.json`, el tag `vMAJOR.MINOR.PATCH` y los binarios `otaaaaaaa-vVERSION.bin`.
 
-Antes de publicar una versión, sincroniza estos cambios con la rama `main` del repositorio OTA. El publicador verifica que el workflow remoto ya compruebe el checksum y los metadatos; si aún no está actualizado, se detiene antes de publicar.
+Usa [ota-project.example.json](ota-project.example.json) como base para otro producto. Configura un `manifestFile` y `releaseTagPrefix` propios para que los binarios de distintos chips nunca compartan canal. El campo `githubRepository` permite usar el mismo repositorio o uno distinto por producto.
 
-## Manifiesto del dispositivo
+El firmware de cada producto debe consultar exactamente el manifiesto de su perfil y validar modelo y chip. El publicador exige `version.txt`, `build/project_description.json`, `sdkconfig`, particiones OTA A/B y rollback cuando el perfil lo solicita. Para imágenes firmadas, la clave privada debe permanecer fuera de ambos repositorios.
 
-Configura en ESP-IDF menuconfig → Hi Tetranutras WiFi / OTA → HTTPS URL for the OTA manifest:
+## Estado de la XIAO ESP32-C3
 
-```text
-https://raw.githubusercontent.com/CeleminXD/otaaaaaaa-ota/main/manifest.json
-```
+El proyecto local `c3_switch` todavía no está preparado para OTA: tiene una sola partición de aplicación, no habilita rollback ni contiene un cliente OTA. Por eso no se creó un perfil publicable para él. El botón lo detecta como proyecto ESP-IDF, pero el publicador lo rechazará hasta que se implemente y configure OTA para ESP32-C3.
 
-Al publicarse un Release estable, el workflow valida la versión y el `.bin`, y actualiza el manifiesto en `main`. No subas `manifest.json` manualmente. El workflow usa `GITHUB_TOKEN` con permiso `contents: write`; si GitHub bloquea la escritura, revisa **Settings → Actions → General → Workflow permissions**.
+## Manifiestos y seguridad
 
-El manifiesto tiene este formato:
+El workflow toma `ota-release.json`, descarga el binario y su `.sha256`, vuelve a calcular el hash y solo entonces actualiza el manifiesto indicado. Los manifiestos contienen versión, URL, modelo, chip y SHA-256. No subas credenciales ni claves privadas a GitHub.
 
-```json
-{
-  "version": "1.0.9",
-  "url": "https://github.com/CeleminXD/otaaaaaaa-ota/releases/download/v1.0.9/otaaaaaaa-v1.0.9.bin",
-  "model": "otaaaaaaa",
-  "target": "esp32c6",
-  "sha256": "SHA-256 real de los bytes completos del .bin publicado"
-}
-```
-
-El empaquetador calcula el SHA-256 del `.bin` firmado y adjunta un archivo `.sha256`. GitHub Actions descarga ambos assets y detiene la publicación del manifiesto si el hash no coincide. El ESP compara `model` con el nombre del proyecto y `target` con el chip compilado, y verifica el hash desde la partición OTA antes de seleccionar esa imagen. Los valores actuales son `otaaaaaaa` y `esp32c6`; para otro producto/chip se requiere compilar una imagen compatible y publicar un manifiesto destinado a ese modelo.
-
-El dispositivo revisa el manifiesto al iniciar y luego cada hora. La publicación en GitHub no fuerza una instalación instantánea: el ESP descarga el firmware al iniciar o en su siguiente revisión OTA, si la versión remota es superior.
-
-## Primera instalación y seguridad
-
-La primera instalación se hace por USB con rollback habilitado y la URL estable del manifiesto configurada. No publiques credenciales Wi-Fi, claves privadas ni archivos `sdkconfig` en este repositorio.
+La publicación en GitHub no fuerza una instalación inmediata: el dispositivo descarga la versión al iniciar o en su siguiente revisión OTA, según el cliente del firmware.
