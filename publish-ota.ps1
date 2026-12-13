@@ -98,8 +98,20 @@ if ($manifestUrl.Length -ge 200) { throw 'La URL del manifiesto excede el límit
 
 $sdkconfigText = [System.IO.File]::ReadAllText($sdkconfigPath)
 if ($product.requireRollback -eq $true) {
-    foreach ($key in @('CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE', 'CONFIG_APP_ROLLBACK_ENABLE')) {
-        if ($sdkconfigText -notmatch "(?m)^$key=y\s*$") { throw "La publicación se detuvo: $key debe estar habilitado para este producto OTA." }
+    if ($sdkconfigText -notmatch '(?m)^CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y\s*$') {
+        throw 'La publicación se detuvo: habilita CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE para rollback OTA.'
+    }
+    $partitionNameMatch = [regex]::Match($sdkconfigText, '(?m)^CONFIG_PARTITION_TABLE_FILENAME="([^"]+)"\s*$')
+    if (-not $partitionNameMatch.Success) { throw 'No pude identificar el archivo de particiones OTA configurado.' }
+    $partitionPath = Join-Path $projectPath $partitionNameMatch.Groups[1].Value
+    if (-not (Test-Path -LiteralPath $partitionPath -PathType Leaf)) { throw "No existe la tabla de particiones: $partitionPath" }
+    $partitionText = [System.IO.File]::ReadAllText($partitionPath)
+    foreach ($partitionPattern in @(
+        '(?im)^\s*otadata\s*,\s*data\s*,\s*ota\s*,',
+        '(?im)^\s*ota_0\s*,\s*app\s*,\s*ota_0\s*,',
+        '(?im)^\s*ota_1\s*,\s*app\s*,\s*ota_1\s*,'
+    )) {
+        if ($partitionText -notmatch $partitionPattern) { throw 'La tabla de particiones debe incluir otadata, ota_0 y ota_1.' }
     }
 }
 if (-not [string]::IsNullOrWhiteSpace([string]$product.manifestConfigKey)) {

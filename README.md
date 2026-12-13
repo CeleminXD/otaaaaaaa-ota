@@ -24,9 +24,11 @@ Usa [ota-project.example.json](ota-project.example.json) como base para otro pro
 
 El firmware de cada producto debe consultar exactamente el manifiesto de su perfil y validar modelo y chip. El publicador exige `version.txt`, `build/project_description.json`, `sdkconfig`, particiones OTA A/B y rollback cuando el perfil lo solicita. Para imágenes firmadas, la clave privada debe permanecer fuera de ambos repositorios.
 
-## Estado de la XIAO ESP32-C3
+## Canales C6 y C3
 
-El proyecto local `c3_switch` todavía no está preparado para OTA: tiene una sola partición de aplicación, no habilita rollback ni contiene un cliente OTA. Por eso no se creó un perfil publicable para él. El botón lo detecta como proyecto ESP-IDF, pero el publicador lo rechazará hasta que se implemente y configure OTA para ESP32-C3.
+Cada canal mantiene sus propios tags, nombres de binario y manifiesto. El C6 usa `vVERSION` y `manifest.json`; el C3 usa `esp32c3-vVERSION` y `manifest-esp32c3.json`. Pueden compartir este repositorio o apuntar a repositorios distintos desde `.ota-publisher.json`.
+
+La versión reconstruida compatible con ESP32-C3 tiene un perfil independiente. La carpeta de ejemplo `c3_switch` sigue siendo un firmware básico de una sola partición y no debe publicarse por OTA.
 
 ## Manifiestos y seguridad
 
