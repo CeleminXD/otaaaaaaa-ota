@@ -18,7 +18,7 @@ gh auth login --hostname github.com --web --git-protocol https
 
 ## Perfil por producto
 
-Cada proyecto OTA debe tener un archivo `.ota-publisher.json` en su raíz. El perfil del ESP32-C6 está en el proyecto `otaaaaaaa` y mantiene `manifest.json`, el tag `vMAJOR.MINOR.PATCH` y los binarios `otaaaaaaa-vVERSION.bin`.
+Cada proyecto OTA debe tener un archivo `.ota-publisher.json` en su raíz. El perfil del ESP32-C6 está en el proyecto `otaaaaaaa` y mantiene `manifest.json`, el tag `vMAJOR.MINOR.PATCH` y los binarios `otaaaaaaa-vVERSION.bin`. Los artefactos locales se guardan en `dist/<modelo>-<chip>/` para que dos publicaciones no compartan archivos temporales.
 
 Usa [ota-project.example.json](ota-project.example.json) como base para otro producto. Configura un `manifestFile` y `releaseTagPrefix` propios para que los binarios de distintos chips nunca compartan canal. El campo `githubRepository` permite usar el mismo repositorio o uno distinto por producto.
 
@@ -26,7 +26,7 @@ El firmware de cada producto debe consultar exactamente el manifiesto de su perf
 
 ## Canales C6 y C3
 
-Cada canal mantiene sus propios tags, nombres de binario y manifiesto. El C6 usa `vVERSION` y `manifest.json`; el C3 usa `esp32c3-vVERSION` y `manifest-esp32c3.json`. Pueden compartir este repositorio o apuntar a repositorios distintos desde `.ota-publisher.json`.
+Cada canal mantiene sus propios tags, nombres de binario y manifiesto. El C6 usa `vVERSION` y `manifest.json`; el C3 usa `esp32c3-vVERSION` y `manifest-esp32c3.json`. Pueden compartir este repositorio o apuntar a repositorios distintos desde `.ota-publisher.json`. `testAPc3` usa el repositorio independiente `CeleminXD/testAPc3-ota`.
 
 La versión reconstruida compatible con ESP32-C3 tiene un perfil independiente. La carpeta de ejemplo `c3_switch` sigue siendo un firmware básico de una sola partición y no debe publicarse por OTA.
 

@@ -70,7 +70,7 @@ $metadata = [ordered]@{
     sha256 = $hash
 }
 
-$distPath = Join-Path $PSScriptRoot 'dist'
+$distPath = Join-Path (Join-Path $PSScriptRoot 'dist') "$model-$target"
 New-Item -ItemType Directory -Force -Path $distPath | Out-Null
 $packagedFirmware = Join-Path $distPath $AssetName
 $checksumPath = "$packagedFirmware.sha256"

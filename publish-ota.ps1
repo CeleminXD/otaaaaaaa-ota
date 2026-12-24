@@ -286,7 +286,7 @@ try {
 
     & $packageScript -EspProjectPath $projectPath -Version $version -GitHubRepository $GitHubRepository -ManifestFile $manifestFile -ReleaseTag $tag -ReleaseTagPrefix $tagPrefix -AssetName $assetName
     if ($LASTEXITCODE -ne 0) { throw "El empaquetador falló ($LASTEXITCODE)." }
-    $distPath = Join-Path $otaRepositoryPath 'dist'
+    $distPath = Join-Path (Join-Path $otaRepositoryPath 'dist') "$model-$target"
     $assetPath = Join-Path $distPath $assetName
     $checksumPath = Join-Path $distPath $checksumAssetName
     $metadataPath = Join-Path $distPath $metadataAssetName
